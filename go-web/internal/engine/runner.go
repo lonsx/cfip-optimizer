@@ -32,7 +32,8 @@ type Runner struct {
 	stop atomic.Bool
 
 	colo      *ColoDB
-	pinnedIPs []string // 历史优选 IP 列表，每轮测速强制优先包含并直通下载测速
+	pinnedIPs []string            // 最近 20 轮历史结果 IP（额外追加，不占常规限额且免地区过滤）
+	pinnedSet map[string]struct{} // O(1) 查询集合
 
 	// IPv6Info 本轮 IPv6 出口探测结果
 	IPv6Info IPv6Info
@@ -70,7 +71,7 @@ func (r *Runner) progress(stage, label string, done, total int, detail string) {
 // ColoDB 返回地区库（守护流程复用它）。
 func (r *Runner) ColoDB() *ColoDB { return r.colo }
 
-// SetPinnedIPs 注入需要每轮测速强制优先包含的历史优选 IP（如最近 20 次历史最优 IP）。
+// SetPinnedIPs 注入最近 N 轮历史结果中的所有 IP（额外追加，不受每轮上限与地区过滤限制）。
 func (r *Runner) SetPinnedIPs(ips []string) {
 	seen := make(map[string]struct{}, len(ips))
 	var out []string
@@ -86,15 +87,15 @@ func (r *Runner) SetPinnedIPs(ips []string) {
 		out = append(out, ip)
 	}
 	r.pinnedIPs = out
+	r.pinnedSet = seen
 }
 
 func (r *Runner) isPinned(ip string) bool {
-	for _, p := range r.pinnedIPs {
-		if p == ip {
-			return true
-		}
+	if len(r.pinnedSet) == 0 {
+		return false
 	}
-	return false
+	_, ok := r.pinnedSet[ip]
+	return ok
 }
 
 // ---------------------------------------------------------------- 主流程
@@ -111,18 +112,22 @@ func (r *Runner) Run() ([]*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	candidates = r.capCandidates(candidates)
 	if len(r.pinnedIPs) > 0 {
-		// 先把历史优选 IP 注入到候选最前面（若未开启 IPv6 则过滤掉 v6）
+		// 若未开启 IPv6 则过滤掉历史 v6 地址，随后额外追加到常规候选池之外（不占常规总数限额）
 		filteredPinned := make([]string, 0, len(r.pinnedIPs))
+		filteredSet := make(map[string]struct{}, len(r.pinnedIPs))
 		for _, ip := range r.pinnedIPs {
 			if !cfg.IPv6 && IsV6(ip) {
 				continue
 			}
 			filteredPinned = append(filteredPinned, ip)
+			filteredSet[ip] = struct{}{}
 		}
 		r.pinnedIPs = filteredPinned
+		r.pinnedSet = filteredSet
+		candidates = r.appendPinnedCandidates(candidates)
 	}
-	candidates = r.capCandidates(candidates)
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("候选 IP 池为空，请检查 IP 段文件")
 	}
@@ -383,18 +388,9 @@ func (r *Runner) pickFromPool(pool []string, capN int, rng *rand.Rand) []string 
 // 这不是「随机抽 20 个」——只有下载阶段才按延迟取前 N 个。
 func (r *Runner) capCandidates(candidates []string) []string {
 	capN := r.cfg.LatencyCap
-	// 合并历史优选 IP（放在最前面）与候选 IP 并去重
-	seen := make(map[string]struct{}, len(candidates)+len(r.pinnedIPs))
-	pool := make([]string, 0, len(candidates)+len(r.pinnedIPs))
-	injected := 0
-	for _, ip := range r.pinnedIPs {
-		if _, ok := seen[ip]; ok {
-			continue
-		}
-		seen[ip] = struct{}{}
-		pool = append(pool, ip)
-		injected++
-	}
+	// 去重保序
+	seen := make(map[string]struct{}, len(candidates))
+	pool := make([]string, 0, len(candidates))
 	for _, ip := range candidates {
 		if _, ok := seen[ip]; ok {
 			continue
@@ -402,47 +398,23 @@ func (r *Runner) capCandidates(candidates []string) []string {
 		seen[ip] = struct{}{}
 		pool = append(pool, ip)
 	}
-	if injected > 0 {
-		r.OnLog(fmt.Sprintf("[1/5] 已优先注入历史优选 IP：%d 个（直接参与本轮竞选）", injected))
-	}
 	total := len(pool)
 	if capN <= 0 || total <= capN {
 		return pool
 	}
 
-	// 若存在上限裁剪，先把 pinnedIPs 保留下来，再用剩余名额按族分配
-	pinnedSet := make(map[string]struct{}, len(r.pinnedIPs))
-	var pinnedPicked []string
-	for _, ip := range r.pinnedIPs {
-		if len(pinnedPicked) >= capN {
-			break
-		}
-		if _, ok := pinnedSet[ip]; !ok {
-			pinnedSet[ip] = struct{}{}
-			pinnedPicked = append(pinnedPicked, ip)
-		}
-	}
-	remainCap := capN - len(pinnedPicked)
-	if remainCap <= 0 {
-		return pinnedPicked
-	}
-
 	v4 := make([]string, 0, total)
 	v6 := make([]string, 0, total)
 	for _, ip := range pool {
-		if _, ok := pinnedSet[ip]; ok {
-			continue
-		}
 		if IsV6(ip) {
 			v6 = append(v6, ip)
 		} else {
 			v4 = append(v4, ip)
 		}
 	}
-	q4, q6 := splitQuota(remainCap, len(v4), len(v6))
+	q4, q6 := splitQuota(capN, len(v4), len(v6))
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
-	picked := append(pinnedPicked, r.pickFromPool(v4, q4, rng)...)
-	picked = append(picked, r.pickFromPool(v6, q6, rng)...)
+	picked := append(r.pickFromPool(v4, q4, rng), r.pickFromPool(v6, q6, rng)...)
 
 	got4, got6 := 0, 0
 	for _, ip := range picked {
@@ -452,9 +424,48 @@ func (r *Runner) capCandidates(candidates []string) []string {
 			got4++
 		}
 	}
-	r.OnLog(fmt.Sprintf("[2/5] 延迟名额分配：%d 个上限 → IPv4 %d、IPv6 %d（含历史优选 %d 个），合计 %d 个参与延迟测速",
-		capN, got4, got6, len(pinnedPicked), len(picked)))
+	r.OnLog(fmt.Sprintf("[2/5] 延迟名额分配：%d 个上限 → IPv4 %d/%d、IPv6 %d/%d，合计 %d 个参与延迟测速",
+		capN, got4, q4, got6, q6, len(picked)))
+	// 供给不足必须明说，否则用户只会看到一个奇怪的比例而不知道原因
+	var deficits []string
+	if got4 < q4 {
+		deficits = append(deficits, fmt.Sprintf("IPv4 供给不足（缺 %d 个）", q4-got4))
+	}
+	if got6 < q6 {
+		deficits = append(deficits, fmt.Sprintf("IPv6 供给不足（缺 %d 个）", q6-got6))
+	}
+	if len(deficits) > 0 {
+		r.OnLog("[2/5] [提示] " + strings.Join(deficits, "、") +
+			"：这是地区合格的候选池本身数量不够，空出的名额已让给另一族，不是对半规则失效")
+	}
 	return picked
+}
+
+// appendPinnedCandidates 在常规候选池上限之外，额外追加最近 N 轮历史结果 IP（去重）。
+func (r *Runner) appendPinnedCandidates(candidates []string) []string {
+	if len(r.pinnedIPs) == 0 {
+		return candidates
+	}
+	seen := make(map[string]struct{}, len(candidates)+len(r.pinnedIPs))
+	out := make([]string, 0, len(candidates)+len(r.pinnedIPs))
+	for _, ip := range candidates {
+		if _, ok := seen[ip]; !ok {
+			seen[ip] = struct{}{}
+			out = append(out, ip)
+		}
+	}
+	added := 0
+	for _, ip := range r.pinnedIPs {
+		if _, ok := seen[ip]; ok {
+			continue
+		}
+		seen[ip] = struct{}{}
+		out = append(out, ip)
+		added++
+	}
+	r.OnLog(fmt.Sprintf("[1/5] 已在常规候选基础上额外追加最近 20 轮历史 IP：%d 个（新增 %d 个，不占常规限额）",
+		len(r.pinnedIPs), added))
+	return out
 }
 
 // ---------------------------------------------------------------- 阶段 2
@@ -768,7 +779,7 @@ func (r *Runner) stageGate(ips []string) []string {
 		}
 	}
 	if pinnedPassed > 0 {
-		r.OnLog(fmt.Sprintf("[2/5] 地区过滤：优先放行 %d 个历史优选 IP 免滤直通延迟阶段", pinnedPassed))
+		r.OnLog(fmt.Sprintf("[2/5] 地区过滤：最近 20 轮历史 IP %d 个不受地区限制，直接放行进入延迟阶段", pinnedPassed))
 	}
 
 	// 补探预算：给延迟阶段凑够名额（按族各一半）后再多留 1/4 余量。
@@ -901,13 +912,12 @@ func (r *Runner) stageGate(ips []string) []string {
 
 // ---------------------------------------------------------------- 阶段 4
 
-// selectDownloadPool 从地区过滤后的结果里挑出参与下载测速的 IP。
+// selectDownloadPool 从地区过滤及延迟测速后的全部结果里挑出参与下载测速的 IP。
 //
-// 语义：
-//  1. 历史优选（pinnedIPs）只要延迟过关，全部优先保留进下载池直通同台复测；
-//  2. 同时保证本轮新节点至少保留 max(topN - len(pinnedPicked), (topN+1)/2) 个名额
-//     （按地址族对半分），既不错过历史好 IP，也不会因历史名额占满而停止探索新 IP。
-func (r *Runner) selectDownloadPool(results []*Result, topN int) ([]*Result, int) {
+// 语义：**严格按 topN（默认 20）及地址族对半规则公平竞争**。
+// 最近 20 轮历史结果 IP（~400 个）已在延迟阶段与本轮新候选同台实测延迟，
+// 延迟优秀者会凭实力进入这 topN 个下载名额，最终本轮结果仍保持 topN（20）个。
+func (r *Runner) selectDownloadPool(results []*Result, topN int) []*Result {
 	pool := append([]*Result{}, results...)
 	sort.SliceStable(pool, func(i, j int) bool {
 		a, b := pool[i].DelayMS, pool[j].DelayMS
@@ -919,60 +929,25 @@ func (r *Runner) selectDownloadPool(results []*Result, topN int) ([]*Result, int
 		}
 		return *a < *b
 	})
-
-	// 先把本轮延迟正常的历史优选 IP 挑出来优先保留
-	var pinnedPicked []*Result
-	var rest []*Result
+	if !r.cfg.SplitEnabled() {
+		if len(pool) > topN {
+			return pool[:topN]
+		}
+		return pool
+	}
+	v4 := make([]*Result, 0, len(pool))
+	v6 := make([]*Result, 0, len(pool))
 	for _, x := range pool {
-		if r.isPinned(x.IP) {
-			pinnedPicked = append(pinnedPicked, x)
+		if IsV6(x.IP) {
+			v6 = append(v6, x)
 		} else {
-			rest = append(rest, x)
+			v4 = append(v4, x)
 		}
 	}
-
-	remain := topN - len(pinnedPicked)
-	if len(pinnedPicked) > 0 {
-		minExplore := (topN + 1) / 2
-		if remain < minExplore {
-			remain = minExplore
-		}
-	}
-	if remain < 0 {
-		remain = 0
-	}
-
-	chosen := make([]*Result, 0, len(pinnedPicked)+remain)
-	chosen = append(chosen, pinnedPicked...)
-
-	if remain > 0 && len(rest) > 0 {
-		if !r.cfg.SplitEnabled() {
-			if len(rest) > remain {
-				chosen = append(chosen, rest[:remain]...)
-			} else {
-				chosen = append(chosen, rest...)
-			}
-		} else {
-			v4 := make([]*Result, 0, len(rest))
-			v6 := make([]*Result, 0, len(rest))
-			for _, x := range rest {
-				if IsV6(x.IP) {
-					v6 = append(v6, x)
-				} else {
-					v4 = append(v4, x)
-				}
-			}
-			q4, q6 := splitQuota(remain, len(v4), len(v6))
-			chosen = append(chosen, v4[:minInt(q4, len(v4))]...)
-			chosen = append(chosen, v6[:minInt(q6, len(v6))]...)
-		}
-	}
-
-	if len(pinnedPicked) > 0 {
-		r.OnLog(fmt.Sprintf("[4/5] 历史优选护送：保留 %d 个历史最优 IP 直通下载竞选 + %d 个本轮新节点",
-			len(pinnedPicked), len(chosen)-len(pinnedPicked)))
-	}
-
+	q4, q6 := splitQuota(topN, len(v4), len(v6))
+	chosen := make([]*Result, 0, q4+q6)
+	chosen = append(chosen, v4[:minInt(q4, len(v4))]...)
+	chosen = append(chosen, v6[:minInt(q6, len(v6))]...)
 	// 保持按延迟升序的整体顺序，日志与页面更好读
 	sort.SliceStable(chosen, func(i, j int) bool {
 		a, b := chosen[i].DelayMS, chosen[j].DelayMS
@@ -984,7 +959,7 @@ func (r *Runner) selectDownloadPool(results []*Result, topN int) ([]*Result, int
 		}
 		return *a < *b
 	})
-	return chosen, len(pinnedPicked)
+	return chosen
 }
 
 func (r *Runner) stageDownload(results []*Result) []*Result {
@@ -1022,31 +997,39 @@ func (r *Runner) stageDownload(results []*Result) []*Result {
 	}
 	pu := ParseTestURL(url, cfg.Port)
 
-	pool, pinnedCnt := r.selectDownloadPool(results, topN)
+	pool := r.selectDownloadPool(results, topN)
 	n6 := 0
+	pinnedInPool := 0
 	for _, x := range pool {
 		if IsV6(x.IP) {
 			n6++
 		}
+		if r.isPinned(x.IP) {
+			pinnedInPool++
+		}
 	}
 	splitNote := ""
 	if cfg.SplitEnabled() {
-		if pinnedCnt > 0 {
-			splitNote = fmt.Sprintf("（IPv4 %d / IPv6 %d，含历史优选 %d）", len(pool)-n6, n6, pinnedCnt)
-		} else {
-			splitNote = fmt.Sprintf("（按地址族对半：IPv4 %d / IPv6 %d）", len(pool)-n6, n6)
-			if n6*2 < len(pool) && len(pool) < topN {
-				splitNote += " —— 两族合计不足设定名额"
-			}
+		splitNote = fmt.Sprintf("（按地址族对半：IPv4 %d / IPv6 %d", len(pool)-n6, n6)
+		if pinnedInPool > 0 {
+			splitNote += fmt.Sprintf("，含历史 %d 个", pinnedInPool)
+		}
+		splitNote += "）"
+		if n6*2 < len(pool) && len(pool) < topN {
+			splitNote += " —— 两族合计不足设定名额"
 		}
 	} else {
-		splitNote = fmt.Sprintf("（混合排序，含 IPv6 %d 个）", n6)
+		splitNote = fmt.Sprintf("（混合排序，含 IPv6 %d 个", n6)
+		if pinnedInPool > 0 {
+			splitNote += fmt.Sprintf("，含历史 %d 个", pinnedInPool)
+		}
+		splitNote += "）"
 	}
 	r.OnLog(fmt.Sprintf("[4/5] 下载测速：从 %d 个候选里取 %d 个 × %d 轮 × %gs 窗口%s",
 		len(results), len(pool), rounds, dl.WindowSec, splitNote))
 	// 名额让位必须显式提示：用户看到「v4 19 / v6 1」时应该立刻知道
 	// 是 v6 供给不足，而不是对半规则没生效
-	if cfg.SplitEnabled() && len(pool) > 0 && pinnedCnt == 0 {
+	if cfg.SplitEnabled() && len(pool) > 0 {
 		half := topN / 2
 		if n6 < minInt(half, topN) && len(pool) >= topN {
 			r.OnLog(fmt.Sprintf("[4/5] [提示] IPv6 只选出 %d 个（目标 %d）：地区合格且延迟过关的 "+

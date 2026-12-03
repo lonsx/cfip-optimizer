@@ -283,7 +283,7 @@ func (a *App) runTask(cfg engine.Config, reason string) {
 			a.mu.Unlock()
 		},
 		a.log)
-	runner.SetPinnedIPs(a.recentBestIPs(20))
+	runner.SetPinnedIPs(a.recentHistoryIPs(20))
 	a.mu.Lock()
 	a.runner = runner
 	a.mu.Unlock()
@@ -349,8 +349,8 @@ func (a *App) recordHistory(reason string, dur float64, results []*engine.Result
 	a.persistHistory()
 }
 
-// recentBestIPs 提取最近 n 次历史测速记录的最优 IP（自动去重保持时间由近到远）。
-func (a *App) recentBestIPs(n int) []string {
+// recentHistoryIPs 提取最近 n 轮历史测速结果中的所有 IP（每轮结果约 20 个，按由近到远顺序去重）。
+func (a *App) recentHistoryIPs(n int) []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if n <= 0 || len(a.History) == 0 {
@@ -360,18 +360,30 @@ func (a *App) recentBestIPs(n int) []string {
 	if len(a.History) < limit {
 		limit = len(a.History)
 	}
-	seen := make(map[string]struct{}, limit)
+	seen := make(map[string]struct{}, limit*20)
 	var out []string
 	for i := 0; i < limit; i++ {
-		ip := strings.TrimSpace(a.History[i].BestIP)
-		if ip == "" {
-			continue
+		h := a.History[i]
+		for _, r := range h.Results {
+			if r == nil {
+				continue
+			}
+			ip := strings.TrimSpace(r.IP)
+			if ip == "" {
+				continue
+			}
+			if _, ok := seen[ip]; ok {
+				continue
+			}
+			seen[ip] = struct{}{}
+			out = append(out, ip)
 		}
-		if _, ok := seen[ip]; ok {
-			continue
+		if bip := strings.TrimSpace(h.BestIP); bip != "" {
+			if _, ok := seen[bip]; !ok {
+				seen[bip] = struct{}{}
+				out = append(out, bip)
+			}
 		}
-		seen[ip] = struct{}{}
-		out = append(out, ip)
 	}
 	return out
 }
