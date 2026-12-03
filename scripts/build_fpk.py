@@ -84,10 +84,11 @@ def main():
     log(out.strip())
 
     log("\n== 4. 执行 fnpack build 构建全平台 FPK ==")
-    rc, out, err = sudo("cd /tmp/cfip-opt-fnpack && fnpack build")
+    rc, out, err = sudo("cd /tmp/cfip-opt-fnpack && (fnpack build; [ -f cfip-opt.fpk ] || fnpack build --nosign)")
     log(out.strip())
     if rc != 0:
         log("fnpack build 失败:\n", err)
+        sudo("rm -rf /tmp/cfip-opt-fnpack " + BUILD)
         cli.close()
         sys.exit(1)
 

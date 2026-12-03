@@ -283,6 +283,7 @@ func (a *App) runTask(cfg engine.Config, reason string) {
 			a.mu.Unlock()
 		},
 		a.log)
+	runner.SetPinnedIPs(a.recentBestIPs(20))
 	a.mu.Lock()
 	a.runner = runner
 	a.mu.Unlock()
@@ -346,6 +347,33 @@ func (a *App) recordHistory(reason string, dur float64, results []*engine.Result
 	}
 	a.mu.Unlock()
 	a.persistHistory()
+}
+
+// recentBestIPs 提取最近 n 次历史测速记录的最优 IP（自动去重保持时间由近到远）。
+func (a *App) recentBestIPs(n int) []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if n <= 0 || len(a.History) == 0 {
+		return nil
+	}
+	limit := n
+	if len(a.History) < limit {
+		limit = len(a.History)
+	}
+	seen := make(map[string]struct{}, limit)
+	var out []string
+	for i := 0; i < limit; i++ {
+		ip := strings.TrimSpace(a.History[i].BestIP)
+		if ip == "" {
+			continue
+		}
+		if _, ok := seen[ip]; ok {
+			continue
+		}
+		seen[ip] = struct{}{}
+		out = append(out, ip)
+	}
+	return out
 }
 
 func (a *App) persistHistory() {
