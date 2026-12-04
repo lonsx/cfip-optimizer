@@ -518,6 +518,7 @@ func (r *Runner) stageLatency(candidates []string) []*Result {
 
 	var done int64
 	var gaveUp int64
+	var httpRejected int64
 	results := make([]*Result, 0, len(candidates))
 	var mu sync.Mutex
 
@@ -533,9 +534,12 @@ func (r *Runner) stageLatency(candidates []string) []*Result {
 				if r.stopped() {
 					continue
 				}
-				samples, colo, aborted := r.probeOne(ip, mode, pu, port, timeout, rounds, totalProbes, gap, stopAfter)
+				samples, colo, aborted, rejected := r.probeOne(ip, mode, pu, port, timeout, rounds, totalProbes, gap, stopAfter)
 				if aborted {
 					atomic.AddInt64(&gaveUp, 1)
+				}
+				if rejected && len(samples) == 0 {
+					atomic.AddInt64(&httpRejected, 1)
 				}
 				cur := int(atomic.AddInt64(&done, 1))
 				if len(samples) > 0 {
@@ -598,6 +602,9 @@ feed:
 	}
 	r.OnLog(fmt.Sprintf("[3/5] 延迟测速完成：%d/%d 个 IP 有响应（握手失败或无样本 %d 个）",
 		before, len(candidates), len(candidates)-before))
+	if httpRejected > 0 {
+		r.OnLog(fmt.Sprintf("[3/5] 已拦截 %d 个 HTTP 异常响应 IP（如 403 Error 1034 边缘受限节点）", httpRejected))
+	}
 	if stopAfter > 0 && gaveUp > 0 {
 		r.OnLog(fmt.Sprintf("[3/5] 提前放弃 %d 个 IP（连续 %d 次不可达，剩余轮次未执行）", gaveUp, stopAfter))
 	}
@@ -625,11 +632,12 @@ feed:
 // 官方地址，额度不再是约束，所以和 ping/tls 一样多轮采样——单次样本无法
 // 反映抖动，一个偶然 20ms 的 IP 会被误判成最优。
 func (r *Runner) probeOne(ip, mode string, pu ParsedURL, port int, timeout time.Duration,
-	rounds, totalProbes int, gap time.Duration, stopAfter int) ([]float64, string, bool) {
+	rounds, totalProbes int, gap time.Duration, stopAfter int) ([]float64, string, bool, bool) {
 
 	samples := make([]float64, 0, totalProbes)
 	colo := ""
 	aborted := false
+	httpRejected := false
 
 	if mode == "httping" {
 		consecFail := 0
@@ -638,8 +646,8 @@ func (r *Runner) probeOne(ip, mode string, pu ParsedURL, port int, timeout time.
 			if r.stopped() {
 				break
 			}
-			rtt, c, _, err := HTTPHead(ip, pu, timeout)
-			if err == nil && rtt > 0 {
+			rtt, c, status, err := HTTPHead(ip, pu, timeout)
+			if err == nil && rtt > 0 && status >= 200 && status < 400 {
 				samples = append(samples, rtt)
 				consecFail = 0
 				if i == 0 {
@@ -651,6 +659,9 @@ func (r *Runner) probeOne(ip, mode string, pu ParsedURL, port int, timeout time.
 					r.colo.Set(ip, c)
 				}
 			} else {
+				if err == nil && status >= 400 {
+					httpRejected = true
+				}
 				consecFail++
 				if stopAfter > 0 && consecFail >= stopAfter {
 					// 连续失败达阈值：剩余轮次跳过，已采样本保留
@@ -665,7 +676,7 @@ func (r *Runner) probeOne(ip, mode string, pu ParsedURL, port int, timeout time.
 		if r.cfg.WarmupDiscard && r.cfg.LatencyRounds >= 2 && firstOK && len(samples) >= 3 {
 			samples = samples[1:]
 		}
-		return samples, colo, aborted
+		return samples, colo, aborted, httpRejected
 	}
 
 	firstOK := false
@@ -709,7 +720,7 @@ func (r *Runner) probeOne(ip, mode string, pu ParsedURL, port int, timeout time.
 	if r.cfg.WarmupDiscard && r.cfg.LatencyRounds >= 2 && firstOK && len(samples) >= 3 {
 		samples = samples[1:]
 	}
-	return samples, colo, aborted
+	return samples, colo, aborted, false
 }
 
 // stageGate 地区过滤（前置阶段）：把候选 IP 收敛到「地区合格」的集合。
@@ -866,13 +877,13 @@ func (r *Runner) stageGate(ips []string) []string {
 					if r.stopped() {
 						continue
 					}
-					_, colo, _, _ := HTTPHead(ip, pu, timeout)
+					_, colo, status, err := HTTPHead(ip, pu, timeout)
 					atomic.AddInt64(&probed, 1)
 					if IsV6(ip) {
 						atomic.AddInt64(&probed6, 1)
 					}
 					colo = strings.ToUpper(colo)
-					if colo != "" {
+					if err == nil && status >= 200 && status < 400 && colo != "" {
 						r.colo.Set(ip, colo)
 						keep(ip, colo)
 					}
@@ -1055,48 +1066,152 @@ func (r *Runner) stageDownload(results []*Result) []*Result {
 		conc = len(pool)
 	}
 
-	var done int64
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, maxInt(1, conc))
-	for _, item := range pool {
-		if r.stopped() {
-			break
+	runDownloadBatch := func(batch []*Result) {
+		if len(batch) == 0 || r.stopped() {
+			return
 		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(it *Result) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			speeds := make([]float64, 0, rounds)
-			for k := 0; k < rounds; k++ {
-				if r.stopped() {
+		var done int64
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, maxInt(1, conc))
+		for _, item := range batch {
+			if r.stopped() {
+				break
+			}
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(it *Result) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				speeds := make([]float64, 0, rounds)
+				for k := 0; k < rounds; k++ {
+					if r.stopped() {
+						break
+					}
+					bps, colo, ok := DownloadRound(it.IP, pu, window, timeout)
+					if ok && colo != "" && it.Colo == "" {
+						it.Colo = colo
+						r.colo.Set(it.IP, colo)
+					}
+					if ok && bps > 0 {
+						speeds = append(speeds, bps)
+					}
+					if gap > 0 && k+1 < rounds {
+						time.Sleep(gap)
+					}
+				}
+				if mean, sigma, hasSigma, ok := MeanSigma(speeds); ok {
+					it.SpeedKBps = F(mean / 1024.0)
+					if hasSigma {
+						it.SpeedSigma = F(sigma / 1024.0)
+					}
+				}
+				it.SpeedOK = len(speeds)
+				it.SpeedRounds = rounds
+				cur := int(atomic.AddInt64(&done, 1))
+				r.progress("download", "下载测速中", cur, len(batch), it.IP)
+			}(item)
+		}
+		wg.Wait()
+	}
+
+	runDownloadBatch(pool)
+
+	// 若本轮下载池中存在完全失败（SpeedOK == 0，如遇到 403 Error 1034 或边缘断开）的节点，
+	// 从同地址族剩余低延迟备选中顺延补测，避免某族全军覆没且无测速数据。
+	if !r.stopped() {
+		tested := make(map[string]struct{}, len(pool)*2)
+		for _, x := range pool {
+			tested[x.IP] = struct{}{}
+		}
+		allSorted := append([]*Result{}, results...)
+		sort.SliceStable(allSorted, func(i, j int) bool {
+			a, b := allSorted[i].DelayMS, allSorted[j].DelayMS
+			if a == nil {
+				return false
+			}
+			if b == nil {
+				return true
+			}
+			return *a < *b
+		})
+		var bk4, bk6 []*Result
+		for _, x := range allSorted {
+			if _, ok := tested[x.IP]; ok {
+				continue
+			}
+			if IsV6(x.IP) {
+				bk6 = append(bk6, x)
+			} else {
+				bk4 = append(bk4, x)
+			}
+		}
+
+		extraTried4, extraTried6 := 0, 0
+		for pass := 0; pass < 2 && !r.stopped(); pass++ {
+			fail4Idx, fail6Idx := []int{}, []int{}
+			for idx, x := range pool {
+				if x.SpeedOK == 0 {
+					if IsV6(x.IP) {
+						fail6Idx = append(fail6Idx, idx)
+					} else {
+						fail4Idx = append(fail4Idx, idx)
+					}
+				}
+			}
+			n4 := minInt(len(fail4Idx), len(bk4))
+			if extraTried4+n4 > topN {
+				n4 = maxInt(0, topN-extraTried4)
+			}
+			n6 := minInt(len(fail6Idx), len(bk6))
+			if extraTried6+n6 > topN {
+				n6 = maxInt(0, topN-extraTried6)
+			}
+			if n4 == 0 && n6 == 0 {
+				break
+			}
+
+			var rep []*Result
+			if n4 > 0 {
+				rep = append(rep, bk4[:n4]...)
+				bk4 = bk4[n4:]
+				extraTried4 += n4
+			}
+			if n6 > 0 {
+				rep = append(rep, bk6[:n6]...)
+				bk6 = bk6[n6:]
+				extraTried6 += n6
+			}
+			r.OnLog(fmt.Sprintf("[4/5] 发现下载失败节点（IPv4 %d / IPv6 %d），从同族备选顺延补测 %d 个",
+				len(fail4Idx), len(fail6Idx), len(rep)))
+			runDownloadBatch(rep)
+
+			// 用测出有效速度的新节点替换失败槽位
+			var repOK4, repOK6 []*Result
+			for _, x := range rep {
+				if x.SpeedOK > 0 {
+					if IsV6(x.IP) {
+						repOK6 = append(repOK6, x)
+					} else {
+						repOK4 = append(repOK4, x)
+					}
+				}
+			}
+			for _, idx := range fail4Idx {
+				if len(repOK4) == 0 {
 					break
 				}
-				bps, colo, ok := DownloadRound(it.IP, pu, window, timeout)
-				if ok && colo != "" && it.Colo == "" {
-					it.Colo = colo
-					r.colo.Set(it.IP, colo)
-				}
-				if ok && bps > 0 {
-					speeds = append(speeds, bps)
-				}
-				if gap > 0 && k+1 < rounds {
-					time.Sleep(gap)
-				}
+				pool[idx] = repOK4[0]
+				repOK4 = repOK4[1:]
 			}
-			if mean, sigma, hasSigma, ok := MeanSigma(speeds); ok {
-				it.SpeedKBps = F(mean / 1024.0)
-				if hasSigma {
-					it.SpeedSigma = F(sigma / 1024.0)
+			for _, idx := range fail6Idx {
+				if len(repOK6) == 0 {
+					break
 				}
+				pool[idx] = repOK6[0]
+				repOK6 = repOK6[1:]
 			}
-			it.SpeedOK = len(speeds)
-			it.SpeedRounds = rounds
-			cur := int(atomic.AddInt64(&done, 1))
-			r.progress("download", "下载测速中", cur, len(pool), it.IP)
-		}(item)
+		}
 	}
-	wg.Wait()
 
 	if dl.MinSpeedKBps > 0 {
 		before := len(pool)
